@@ -210,16 +210,6 @@ func (c *Conn) Write(ctx context.Context, typ MessageType, p []byte) error {
 	return nil
 }
 
-// WriteBinaryParts writes the concatenation of parts as one binary message.
-func (c *Conn) WriteBinaryParts(ctx context.Context, parts ...[]byte) error {
-	b := bpool.Get()
-	defer bpool.Put(b)
-	for _, part := range parts {
-		_, _ = b.Write(part)
-	}
-	return c.Write(ctx, MessageBinary, b.Bytes())
-}
-
 func (c *Conn) write(typ MessageType, p []byte) error {
 	if c.isClosed() {
 		return net.ErrClosed
@@ -355,7 +345,7 @@ func (c *Conn) Reader(ctx context.Context) (MessageType, io.Reader, error) {
 // Writer returns a writer to write a WebSocket data message to the connection.
 // It buffers the entire message in memory and then sends it when the writer
 // is closed.
-func (c *Conn) Writer(ctx context.Context, typ MessageType) (io.WriteCloser, error) {
+func (c *Conn) Writer(ctx context.Context, typ MessageType) (MessageWriter, error) {
 	return &writer{
 		c:   c,
 		ctx: ctx,
@@ -397,6 +387,30 @@ func (w *writer) Close() error {
 		return fmt.Errorf("failed to close writer: %w", err)
 	}
 	return nil
+}
+
+func (w *writer) WriteAndClose(p []byte) error {
+	if _, err := w.Write(p); err != nil {
+		return err
+	}
+	return w.Close()
+}
+
+func (w *writer) WritePartsAndClose(parts ...[]byte) error {
+	for _, part := range parts {
+		if _, err := w.Write(part); err != nil {
+			return err
+		}
+	}
+	return w.Close()
+}
+
+func (w *writer) Abort() {
+	if w.closed {
+		return
+	}
+	w.closed = true
+	bpool.Put(w.b)
 }
 
 // CloseRead implements *Conn.CloseRead for wasm.

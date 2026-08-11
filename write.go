@@ -23,10 +23,12 @@ import (
 // a WebSocket message of type dataType to the connection.
 //
 // You must close the writer once you have written the entire message.
+// Use WriteAndClose or WritePartsAndClose when the final fragment has data.
+// Close is retained for messages whose final fragment is empty.
 //
 // Only one writer can be open at a time, multiple calls will block until the previous writer
 // is closed.
-func (c *Conn) Writer(ctx context.Context, typ MessageType) (io.WriteCloser, error) {
+func (c *Conn) Writer(ctx context.Context, typ MessageType) (MessageWriter, error) {
 	w, err := c.writer(ctx, typ)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get writer: %w", err)
@@ -44,17 +46,6 @@ func (c *Conn) Write(ctx context.Context, typ MessageType, p []byte) error {
 	_, err := c.write(ctx, typ, p)
 	if err != nil {
 		return fmt.Errorf("failed to write msg: %w", err)
-	}
-	return nil
-}
-
-// WriteBinaryParts writes the concatenation of parts as one binary message.
-// The parts are not modified. It is useful when a small protocol header and a
-// large payload already live in separate buffers.
-func (c *Conn) WriteBinaryParts(ctx context.Context, parts ...[]byte) error {
-	_, err := c.writeBinaryParts(ctx, parts)
-	if err != nil {
-		return fmt.Errorf("failed to write binary parts: %w", err)
 	}
 	return nil
 }
@@ -103,7 +94,7 @@ func (mw *msgWriter) flateContextTakeover() bool {
 	return !mw.c.copts.serverNoContextTakeover
 }
 
-func (c *Conn) writer(ctx context.Context, typ MessageType) (io.WriteCloser, error) {
+func (c *Conn) writer(ctx context.Context, typ MessageType) (MessageWriter, error) {
 	err := c.msgWriter.reset(ctx, typ)
 	if err != nil {
 		return nil, err
@@ -125,30 +116,95 @@ func (c *Conn) write(ctx context.Context, typ MessageType, p []byte) (int, error
 	return c.msgWriter.writeCompressedFrame(ctx, p)
 }
 
-func (c *Conn) writeBinaryParts(ctx context.Context, parts [][]byte) (int, error) {
-	err := c.msgWriter.reset(ctx, MessageBinary)
+func (mw *msgWriter) writePartsAndClose(parts [][]byte) error {
+	err := mw.writeMu.lock(mw.ctx)
 	if err != nil {
-		return 0, err
+		return fmt.Errorf("failed to write: %w", err)
 	}
-	defer c.msgWriter.mu.unlock()
+	defer mw.writeMu.unlock()
+
+	if mw.closed {
+		return errors.New("cannot use closed writer")
+	}
 
 	total := 0
 	for _, part := range parts {
 		if len(part) > int(^uint(0)>>1)-total {
-			return 0, errors.New("binary parts message too large")
+			return errors.New("message parts are too large")
 		}
 		total += len(part)
 	}
-	if !c.flate() || total < c.flateThreshold {
-		return c.writeFrameParts(ctx, true, false, c.msgWriter.opcode, parts, total)
+
+	if mw.flate || (mw.c.flate() && mw.opcode != opContinuation && total >= mw.c.flateThreshold) {
+		return mw.writeCompressedPartsAndClose(parts)
 	}
+
+	_, err = mw.c.writeFrameParts(mw.ctx, true, false, mw.opcode, parts, total)
+	if err != nil {
+		return fmt.Errorf("failed to write final data frame: %w", err)
+	}
+	mw.closed = true
+	mw.mu.unlock()
+	return nil
+}
+
+func (mw *msgWriter) writeCompressedPartsAndClose(parts [][]byte) error {
+	mw.ensureFlate()
 
 	buf := bpool.Get()
 	defer bpool.Put(buf)
+
+	origWriter := mw.trimWriter.w
+	mw.trimWriter.w = buf
+	defer func() {
+		mw.trimWriter.w = origWriter
+	}()
+
 	for _, part := range parts {
-		_, _ = buf.Write(part)
+		if _, err := mw.flateWriter.Write(part); err != nil {
+			return fmt.Errorf("failed to compress: %w", err)
+		}
 	}
-	return c.msgWriter.writeCompressedFrame(ctx, buf.Bytes())
+	if err := mw.flateWriter.Flush(); err != nil {
+		return fmt.Errorf("failed to flush compression: %w", err)
+	}
+	mw.trimWriter.reset()
+
+	_, err := mw.c.writeFrame(mw.ctx, true, mw.flate, mw.opcode, buf.Bytes())
+	if err != nil {
+		return fmt.Errorf("failed to write final compressed frame: %w", err)
+	}
+	mw.closed = true
+	if !mw.flateContextTakeover() {
+		mw.putFlateWriter()
+	}
+	mw.mu.unlock()
+	return nil
+}
+
+// WriteAndClose writes p as the final fragment of the message.
+func (mw *msgWriter) WriteAndClose(p []byte) error {
+	return mw.writePartsAndClose([][]byte{p})
+}
+
+// WritePartsAndClose writes the concatenation of parts as the final fragment
+// of the message. The parts are not modified.
+func (mw *msgWriter) WritePartsAndClose(parts ...[]byte) error {
+	return mw.writePartsAndClose(parts)
+}
+
+// Abort releases the writer without sending a final frame.
+func (mw *msgWriter) Abort() {
+	if err := mw.writeMu.lock(mw.ctx); err != nil {
+		return
+	}
+	defer mw.writeMu.unlock()
+	if mw.closed {
+		return
+	}
+	mw.closed = true
+	mw.putFlateWriter()
+	mw.mu.unlock()
 }
 
 func (mw *msgWriter) reset(ctx context.Context, typ MessageType) error {
@@ -266,38 +322,10 @@ func (mw *msgWriter) write(p []byte) (int, error) {
 	return n, nil
 }
 
-// Close flushes the frame to the connection.
+// Close ends the message without adding data to its final fragment.
 func (mw *msgWriter) Close() (err error) {
 	defer errd.Wrap(&err, "failed to close writer")
-
-	err = mw.writeMu.lock(mw.ctx)
-	if err != nil {
-		return err
-	}
-	defer mw.writeMu.unlock()
-
-	if mw.closed {
-		return errors.New("writer already closed")
-	}
-	mw.closed = true
-
-	if mw.flate {
-		err = mw.flateWriter.Flush()
-		if err != nil {
-			return fmt.Errorf("failed to flush flate: %w", err)
-		}
-	}
-
-	_, err = mw.c.writeFrame(mw.ctx, true, mw.flate, mw.opcode, nil)
-	if err != nil {
-		return fmt.Errorf("failed to write fin frame: %w", err)
-	}
-
-	if mw.flate && !mw.flateContextTakeover() {
-		mw.putFlateWriter()
-	}
-	mw.mu.unlock()
-	return nil
+	return mw.WriteAndClose(nil)
 }
 
 func (mw *msgWriter) close() {
