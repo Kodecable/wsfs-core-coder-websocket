@@ -48,6 +48,14 @@ type DialOptions struct {
 	// for CompressionContextTakeover.
 	CompressionThreshold int
 
+	// ReadBufferSize is the size of the connection read buffer. Zero uses the
+	// default 4 KiB buffer.
+	ReadBufferSize int
+
+	// WriteBufferSize is the size of the connection write buffer. Zero uses the
+	// default 4 KiB buffer.
+	WriteBufferSize int
+
 	// OnPingReceived is an optional callback invoked synchronously when a ping frame is received.
 	//
 	// The payload contains the application data of the ping frame.
@@ -180,8 +188,10 @@ func dial(ctx context.Context, urls string, opts *DialOptions, rand io.Reader) (
 		flateThreshold: opts.CompressionThreshold,
 		onPingReceived: opts.OnPingReceived,
 		onPongReceived: opts.OnPongReceived,
-		br:             getBufioReader(rwc),
-		bw:             getBufioWriter(rwc),
+		br:             getBufioReaderSize(rwc, opts.ReadBufferSize),
+		bw:             getBufioWriterSize(rwc, opts.WriteBufferSize),
+		readBufPooled:  useDefaultBufferPool(opts.ReadBufferSize),
+		writeBufPooled: useDefaultBufferPool(opts.WriteBufferSize),
 	}), resp, nil
 }
 
@@ -318,6 +328,12 @@ func verifyServerExtensions(copts *compressionOptions, h http.Header) (*compress
 
 var bufioReaderPool sync.Pool
 
+const defaultBufferSize = 4096
+
+func useDefaultBufferPool(size int) bool {
+	return size <= 0
+}
+
 func getBufioReader(r io.Reader) *bufio.Reader {
 	br, ok := bufioReaderPool.Get().(*bufio.Reader)
 	if !ok {
@@ -325,6 +341,13 @@ func getBufioReader(r io.Reader) *bufio.Reader {
 	}
 	br.Reset(r)
 	return br
+}
+
+func getBufioReaderSize(r io.Reader, size int) *bufio.Reader {
+	if useDefaultBufferPool(size) {
+		return getBufioReader(r)
+	}
+	return bufio.NewReaderSize(r, size)
 }
 
 func putBufioReader(br *bufio.Reader) {
@@ -340,6 +363,13 @@ func getBufioWriter(w io.Writer) *bufio.Writer {
 	}
 	bw.Reset(w)
 	return bw
+}
+
+func getBufioWriterSize(w io.Writer, size int) *bufio.Writer {
+	if useDefaultBufferPool(size) {
+		return getBufioWriter(w)
+	}
+	return bufio.NewWriterSize(w, size)
 }
 
 func putBufioWriter(bw *bufio.Writer) {

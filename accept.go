@@ -64,6 +64,14 @@ type AcceptOptions struct {
 	// for CompressionContextTakeover.
 	CompressionThreshold int
 
+	// ReadBufferSize is the size of the connection read buffer. Zero uses the
+	// default 4 KiB buffer.
+	ReadBufferSize int
+
+	// WriteBufferSize is the size of the connection write buffer. Zero uses the
+	// default 4 KiB buffer.
+	WriteBufferSize int
+
 	// OnPingReceived is an optional callback invoked synchronously when a ping frame is received.
 	//
 	// The payload contains the application data of the ping frame.
@@ -166,6 +174,9 @@ func accept(w http.ResponseWriter, r *http.Request, opts *AcceptOptions) (_ *Con
 	// https://github.com/golang/go/issues/32314
 	b, _ := brw.Reader.Peek(brw.Reader.Buffered())
 	brw.Reader.Reset(io.MultiReader(bytes.NewReader(b), netConn))
+	if err := brw.Writer.Flush(); err != nil {
+		return nil, fmt.Errorf("failed to flush handshake response: %w", err)
+	}
 
 	return newConn(connConfig{
 		subprotocol:    w.Header().Get("Sec-WebSocket-Protocol"),
@@ -176,8 +187,10 @@ func accept(w http.ResponseWriter, r *http.Request, opts *AcceptOptions) (_ *Con
 		onPingReceived: opts.OnPingReceived,
 		onPongReceived: opts.OnPongReceived,
 
-		br: brw.Reader,
-		bw: brw.Writer,
+		br:             getBufioReaderSize(brw.Reader, opts.ReadBufferSize),
+		bw:             getBufioWriterSize(netConn, opts.WriteBufferSize),
+		readBufPooled:  useDefaultBufferPool(opts.ReadBufferSize),
+		writeBufPooled: useDefaultBufferPool(opts.WriteBufferSize),
 	}), nil
 }
 

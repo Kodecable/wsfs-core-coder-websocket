@@ -50,6 +50,8 @@ type Conn struct {
 	flateThreshold int
 	br             *bufio.Reader
 	bw             *bufio.Writer
+	readBufPooled  bool // br came from the default pool and is returned on close.
+	writeBufPooled bool // bw came from the default pool and is returned on close.
 
 	readTimeoutStop  atomic.Pointer[func() bool]
 	writeTimeoutStop atomic.Pointer[func() bool]
@@ -97,8 +99,10 @@ type connConfig struct {
 	onPingReceived func(context.Context, []byte) bool
 	onPongReceived func(context.Context, []byte)
 
-	br *bufio.Reader
-	bw *bufio.Writer
+	br             *bufio.Reader
+	bw             *bufio.Writer
+	readBufPooled  bool
+	writeBufPooled bool
 }
 
 func newConn(cfg connConfig) *Conn {
@@ -109,8 +113,10 @@ func newConn(cfg connConfig) *Conn {
 		copts:          cfg.copts,
 		flateThreshold: cfg.flateThreshold,
 
-		br: cfg.br,
-		bw: cfg.bw,
+		br:             cfg.br,
+		bw:             cfg.bw,
+		readBufPooled:  cfg.readBufPooled,
+		writeBufPooled: cfg.writeBufPooled,
 
 		closed:         make(chan struct{}),
 		activePings:    make(map[string]chan<- struct{}),
