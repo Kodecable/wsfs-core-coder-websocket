@@ -157,7 +157,7 @@ func (mr *msgReader) close() {
 		mr.flateBufio = nil
 	}
 
-	if mr.c.client {
+	if mr.c.readBufPooled {
 		putBufioReader(mr.c.br)
 		mr.c.br = nil
 	}

@@ -264,7 +264,7 @@ func (mw *msgWriter) Close() (err error) {
 }
 
 func (mw *msgWriter) close() {
-	if mw.c.client {
+	if mw.c.writeBufPooled {
 		mw.c.writeFrameMu.forceLock()
 		putBufioWriter(mw.c.bw)
 		mw.c.bw = nil
