@@ -210,6 +210,16 @@ func (c *Conn) Write(ctx context.Context, typ MessageType, p []byte) error {
 	return nil
 }
 
+// WriteBinaryParts writes the concatenation of parts as one binary message.
+func (c *Conn) WriteBinaryParts(ctx context.Context, parts ...[]byte) error {
+	b := bpool.Get()
+	defer bpool.Put(b)
+	for _, part := range parts {
+		_, _ = b.Write(part)
+	}
+	return c.Write(ctx, MessageBinary, b.Bytes())
+}
+
 func (c *Conn) write(typ MessageType, p []byte) error {
 	if c.isClosed() {
 		return net.ErrClosed

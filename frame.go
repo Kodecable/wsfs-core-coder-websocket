@@ -101,30 +101,23 @@ func readFrameHeader(r *bufio.Reader, readBuf []byte) (h header, err error) {
 	return h, nil
 }
 
-// writeFrameHeader writes the bytes of the header to w.
-// See https://tools.ietf.org/html/rfc6455#section-5.2
-func writeFrameHeader(h header, w *bufio.Writer, buf []byte) (err error) {
-	defer errd.Wrap(&err, "failed to write frame header")
+const maxFrameHeaderSize = 14
 
-	var b byte
+// frameHeaderBytes encodes h into dst and returns the encoded header length.
+// See https://tools.ietf.org/html/rfc6455#section-5.2.
+func frameHeaderBytes(h header, dst []byte) int {
+	dst[0] = byte(h.opcode)
 	if h.fin {
-		b |= 1 << 7
+		dst[0] |= 1 << 7
 	}
 	if h.rsv1 {
-		b |= 1 << 6
+		dst[0] |= 1 << 6
 	}
 	if h.rsv2 {
-		b |= 1 << 5
+		dst[0] |= 1 << 5
 	}
 	if h.rsv3 {
-		b |= 1 << 4
-	}
-
-	b |= byte(h.opcode)
-
-	err = w.WriteByte(b)
-	if err != nil {
-		return err
+		dst[0] |= 1 << 4
 	}
 
 	lengthByte := byte(0)
@@ -132,38 +125,32 @@ func writeFrameHeader(h header, w *bufio.Writer, buf []byte) (err error) {
 		lengthByte |= 1 << 7
 	}
 
+	i := 2
 	switch {
 	case h.payloadLength > math.MaxUint16:
 		lengthByte |= 127
+		binary.BigEndian.PutUint64(dst[i:], uint64(h.payloadLength))
+		i += 8
 	case h.payloadLength > 125:
 		lengthByte |= 126
+		binary.BigEndian.PutUint16(dst[i:], uint16(h.payloadLength))
+		i += 2
 	case h.payloadLength >= 0:
 		lengthByte |= byte(h.payloadLength)
 	}
-	err = w.WriteByte(lengthByte)
-	if err != nil {
-		return err
-	}
-
-	switch {
-	case h.payloadLength > math.MaxUint16:
-		binary.BigEndian.PutUint64(buf, uint64(h.payloadLength))
-		_, err = w.Write(buf)
-	case h.payloadLength > 125:
-		binary.BigEndian.PutUint16(buf, uint16(h.payloadLength))
-		_, err = w.Write(buf[:2])
-	}
-	if err != nil {
-		return err
-	}
+	dst[1] = lengthByte
 
 	if h.masked {
-		binary.LittleEndian.PutUint32(buf, h.maskKey)
-		_, err = w.Write(buf[:4])
-		if err != nil {
-			return err
-		}
+		binary.LittleEndian.PutUint32(dst[i:], h.maskKey)
+		i += 4
 	}
+	return i
+}
 
-	return nil
+// writeFrameHeader writes the bytes of the header to w.
+// See https://tools.ietf.org/html/rfc6455#section-5.2
+func writeFrameHeader(h header, w *bufio.Writer, buf []byte) (err error) {
+	defer errd.Wrap(&err, "failed to write frame header")
+	_, err = w.Write(buf[:frameHeaderBytes(h, buf)])
+	return err
 }
