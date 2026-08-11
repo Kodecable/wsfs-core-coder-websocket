@@ -78,7 +78,7 @@ func testHeader(t *testing.T, h header) {
 	w := bufio.NewWriter(b)
 	r := bufio.NewReader(b)
 
-	err := writeFrameHeader(h, w, make([]byte, 8))
+	err := writeFrameHeader(h, w, make([]byte, maxFrameHeaderSize))
 	assert.Success(t, err)
 
 	err = w.Flush()

@@ -67,8 +67,10 @@ type Conn struct {
 	msgWriter      *msgWriter
 	writeFrameMu   *mu
 	writeBuf       []byte
-	writeHeaderBuf [8]byte
+	writeHeaderBuf [maxFrameHeaderSize]byte
 	writeHeader    header
+	writevHeader   [maxFrameHeaderSize]byte
+	writev         [17][]byte
 
 	// Close handshake state.
 	closeStateMu     sync.RWMutex

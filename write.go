@@ -48,6 +48,17 @@ func (c *Conn) Write(ctx context.Context, typ MessageType, p []byte) error {
 	return nil
 }
 
+// WriteBinaryParts writes the concatenation of parts as one binary message.
+// The parts are not modified. It is useful when a small protocol header and a
+// large payload already live in separate buffers.
+func (c *Conn) WriteBinaryParts(ctx context.Context, parts ...[]byte) error {
+	_, err := c.writeBinaryParts(ctx, parts)
+	if err != nil {
+		return fmt.Errorf("failed to write binary parts: %w", err)
+	}
+	return nil
+}
+
 type msgWriter struct {
 	c *Conn
 
@@ -112,6 +123,32 @@ func (c *Conn) write(ctx context.Context, typ MessageType, p []byte) (int, error
 	}
 
 	return c.msgWriter.writeCompressedFrame(ctx, p)
+}
+
+func (c *Conn) writeBinaryParts(ctx context.Context, parts [][]byte) (int, error) {
+	err := c.msgWriter.reset(ctx, MessageBinary)
+	if err != nil {
+		return 0, err
+	}
+	defer c.msgWriter.mu.unlock()
+
+	total := 0
+	for _, part := range parts {
+		if len(part) > int(^uint(0)>>1)-total {
+			return 0, errors.New("binary parts message too large")
+		}
+		total += len(part)
+	}
+	if !c.flate() || total < c.flateThreshold {
+		return c.writeFrameParts(ctx, true, false, c.msgWriter.opcode, parts, total)
+	}
+
+	buf := bpool.Get()
+	defer bpool.Put(buf)
+	for _, part := range parts {
+		_, _ = buf.Write(part)
+	}
+	return c.msgWriter.writeCompressedFrame(ctx, buf.Bytes())
 }
 
 func (mw *msgWriter) reset(ctx context.Context, typ MessageType) error {
@@ -288,6 +325,10 @@ func (c *Conn) writeControl(ctx context.Context, opcode opcode, p []byte) error 
 
 // writeFrame handles all writes to the connection.
 func (c *Conn) writeFrame(ctx context.Context, fin bool, flate bool, opcode opcode, p []byte) (_ int, err error) {
+	return c.writeFrameParts(ctx, fin, flate, opcode, [][]byte{p}, len(p))
+}
+
+func (c *Conn) writeFrameParts(ctx context.Context, fin bool, flate bool, opcode opcode, parts [][]byte, payloadLength int) (_ int, err error) {
 	err = c.writeFrameMu.lock(ctx)
 	if err != nil {
 		return 0, err
@@ -327,7 +368,7 @@ func (c *Conn) writeFrame(ctx context.Context, fin bool, flate bool, opcode opco
 
 	c.writeHeader.fin = fin
 	c.writeHeader.opcode = opcode
-	c.writeHeader.payloadLength = int64(len(p))
+	c.writeHeader.payloadLength = int64(payloadLength)
 
 	if c.client {
 		c.writeHeader.masked = true
@@ -343,12 +384,20 @@ func (c *Conn) writeFrame(ctx context.Context, fin bool, flate bool, opcode opco
 		c.writeHeader.rsv1 = true
 	}
 
+	if !c.client && fin && !flate && opcode == opBinary && payloadLength >= c.bw.Size() && len(parts) <= len(c.writev)-1 {
+		n, writeErr := c.writeFrameVector(parts, payloadLength)
+		if writeErr != nil {
+			return n, writeErr
+		}
+		return n, nil
+	}
+
 	err = writeFrameHeader(c.writeHeader, c.bw, c.writeHeaderBuf[:])
 	if err != nil {
 		return 0, err
 	}
 
-	n, err := c.writeFramePayload(p)
+	n, err := c.writeFramePartsPayload(parts)
 	if err != nil {
 		return n, err
 	}
@@ -370,39 +419,73 @@ func (c *Conn) writeFrame(ctx context.Context, fin bool, flate bool, opcode opco
 }
 
 func (c *Conn) writeFramePayload(p []byte) (n int, err error) {
+	return c.writeFramePartsPayload([][]byte{p})
+}
+
+func (c *Conn) writeFramePartsPayload(parts [][]byte) (n int, err error) {
 	defer errd.Wrap(&err, "failed to write frame payload")
 
 	if !c.writeHeader.masked {
-		return c.bw.Write(p)
+		for _, part := range parts {
+			written, writeErr := c.bw.Write(part)
+			n += written
+			if writeErr != nil {
+				return n, writeErr
+			}
+		}
+		return n, nil
 	}
 
 	maskKey := c.writeHeader.maskKey
-	for len(p) > 0 {
-		// If the buffer is full, we need to flush.
-		if c.bw.Available() == 0 {
-			err = c.bw.Flush()
+	for _, part := range parts {
+		p := part
+		for len(p) > 0 {
+			// If the buffer is full, we need to flush.
+			if c.bw.Available() == 0 {
+				err = c.bw.Flush()
+				if err != nil {
+					return n, err
+				}
+			}
+
+			// Start of next write in the buffer.
+			i := c.bw.Buffered()
+
+			j := min(len(p), c.bw.Available())
+
+			_, err := c.bw.Write(p[:j])
 			if err != nil {
 				return n, err
 			}
+
+			maskKey = mask(c.writeBuf[i:c.bw.Buffered()], maskKey)
+
+			p = p[j:]
+			n += j
 		}
-
-		// Start of next write in the buffer.
-		i := c.bw.Buffered()
-
-		j := min(len(p), c.bw.Available())
-
-		_, err := c.bw.Write(p[:j])
-		if err != nil {
-			return n, err
-		}
-
-		maskKey = mask(c.writeBuf[i:c.bw.Buffered()], maskKey)
-
-		p = p[j:]
-		n += j
 	}
 
 	return n, nil
+}
+
+func (c *Conn) writeFrameVector(parts [][]byte, payloadLength int) (int, error) {
+	if err := c.bw.Flush(); err != nil {
+		return 0, fmt.Errorf("failed to flush: %w", err)
+	}
+	headerLen := frameHeaderBytes(c.writeHeader, c.writevHeader[:])
+	c.writev[0] = c.writevHeader[:headerLen]
+	for i, part := range parts {
+		c.writev[i+1] = part
+	}
+	buffers := net.Buffers(c.writev[:len(parts)+1])
+	n, err := buffers.WriteTo(c.rwc)
+	if err != nil {
+		return int(n), err
+	}
+	if n != int64(payloadLength+headerLen) {
+		return int(n), io.ErrShortWrite
+	}
+	return payloadLength, nil
 }
 
 // extractBufioWriterBuf grabs the []byte backing a *bufio.Writer
