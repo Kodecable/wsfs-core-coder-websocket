@@ -6,13 +6,15 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"sync"
 	"testing"
+	"time"
 )
 
-func TestWriteBinaryPartsClientWire(t *testing.T) {
+func TestWritePartsAndCloseClientWire(t *testing.T) {
 	client, peer := net.Pipe()
 	defer peer.Close()
 
@@ -30,9 +32,13 @@ func TestWriteBinaryPartsClientWire(t *testing.T) {
 		before[i] = append([]byte(nil), parts[i]...)
 	}
 
+	w, err := c.Writer(context.Background(), MessageBinary)
+	if err != nil {
+		t.Fatal(err)
+	}
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- c.WriteBinaryParts(context.Background(), parts...)
+		errCh <- w.WritePartsAndClose(parts...)
 	}()
 
 	r := bufio.NewReader(peer)
@@ -61,14 +67,18 @@ func TestWriteBinaryPartsClientWire(t *testing.T) {
 	}
 }
 
-func TestWriteBinaryPartsServerVectorAndFallback(t *testing.T) {
+func TestWritePartsAndCloseServerVectorAndFallback(t *testing.T) {
 	t.Run("vector", func(t *testing.T) {
 		rwc := &recordingRWC{}
 		c := newServerTestConn(rwc)
 		defer c.CloseNow()
 
 		parts := [][]byte{[]byte("prefix"), bytes.Repeat([]byte("p"), defaultBufferSize)}
-		if err := c.WriteBinaryParts(context.Background(), parts...); err != nil {
+		w, err := c.Writer(context.Background(), MessageBinary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.WritePartsAndClose(parts...); err != nil {
 			t.Fatal(err)
 		}
 		if c.writevHeader[0] == 0 {
@@ -86,7 +96,11 @@ func TestWriteBinaryPartsServerVectorAndFallback(t *testing.T) {
 		for i := range parts {
 			parts[i] = bytes.Repeat([]byte{byte(i)}, 300)
 		}
-		if err := c.WriteBinaryParts(context.Background(), parts...); err != nil {
+		w, err := c.Writer(context.Background(), MessageBinary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.WritePartsAndClose(parts...); err != nil {
 			t.Fatal(err)
 		}
 		if c.writevHeader[0] != 0 {
@@ -120,15 +134,19 @@ func TestFrameHeaderBytesMatchesBufferedWriter(t *testing.T) {
 	}
 }
 
-func TestWriteBinaryPartsCompressed(t *testing.T) {
+func TestWritePartsAndCloseCompressed(t *testing.T) {
 	c1, c2 := newWebsocketPair(CompressionNoContextTakeover.opts())
 	defer c1.CloseNow()
 	defer c2.CloseNow()
 
 	parts := [][]byte{bytes.Repeat([]byte("a"), 128), bytes.Repeat([]byte("b"), 128)}
+	w, err := c1.Writer(context.Background(), MessageBinary)
+	if err != nil {
+		t.Fatal(err)
+	}
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- c1.WriteBinaryParts(context.Background(), parts...)
+		errCh <- w.WritePartsAndClose(parts...)
 	}()
 
 	typ, reader, err := c2.Reader(context.Background())
@@ -150,7 +168,139 @@ func TestWriteBinaryPartsCompressed(t *testing.T) {
 	}
 }
 
-func BenchmarkWriteBinaryParts(b *testing.B) {
+func TestWritePartsAndCloseInterleavesWithWriteAndWriter(t *testing.T) {
+	client, server := newWebsocketPair(nil)
+	defer client.CloseNow()
+	defer server.CloseNow()
+
+	type wantMessage struct {
+		typ MessageType
+		p   string
+	}
+	want := []wantMessage{
+		{MessageText, "first"},
+		{MessageBinary, "second"},
+		{MessageText, "third"},
+	}
+	readErr := make(chan error, 1)
+	go func() {
+		for _, want := range want {
+			typ, reader, err := server.Reader(context.Background())
+			if err != nil {
+				readErr <- err
+				return
+			}
+			got, err := io.ReadAll(reader)
+			if err != nil {
+				readErr <- err
+				return
+			}
+			if typ != want.typ || string(got) != want.p {
+				readErr <- errors.New("unexpected message while interleaving writes")
+				return
+			}
+		}
+		readErr <- nil
+	}()
+
+	w, err := client.Writer(context.Background(), MessageText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.WritePartsAndClose([]byte("fir"), []byte("st")); err != nil {
+		t.Fatal(err)
+	}
+	w, err = client.Writer(context.Background(), MessageBinary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("second")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Write(context.Background(), MessageText, []byte("third")); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-readErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWritePartsAndCloseWaitsForWriter(t *testing.T) {
+	client, server := newWebsocketPair(nil)
+	defer client.CloseNow()
+	defer server.CloseNow()
+
+	readErr := make(chan error, 1)
+	go func() {
+		for _, want := range []string{"stream", "parts"} {
+			_, reader, err := server.Reader(context.Background())
+			if err != nil {
+				readErr <- err
+				return
+			}
+			got, err := io.ReadAll(reader)
+			if err != nil || string(got) != want {
+				readErr <- errors.New("unexpected message after writer lock")
+				return
+			}
+		}
+		readErr <- nil
+	}()
+
+	w, err := client.Writer(context.Background(), MessageBinary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	_, err = client.Writer(ctx, MessageBinary)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Writer while another writer is open = %v, want deadline exceeded", err)
+	}
+	if _, err := w.Write([]byte("stream")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	w, err = client.Writer(context.Background(), MessageBinary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.WritePartsAndClose([]byte("par"), []byte("ts")); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-readErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWriteAndCloseFailureCanAbortWriter(t *testing.T) {
+	c := newServerTestConn(failingRWC{})
+	defer c.CloseNow()
+
+	w, err := c.Writer(context.Background(), MessageBinary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.WriteAndClose([]byte("message")); err == nil {
+		t.Fatal("WriteAndClose succeeded with a failing connection")
+	}
+	w.Abort()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	w, err = c.Writer(ctx, MessageBinary)
+	if err != nil {
+		t.Fatalf("writer lock was not released after abort: %v", err)
+	}
+	w.Abort()
+}
+
+func BenchmarkWritePartsAndClose(b *testing.B) {
 	rwc := &recordingRWC{}
 	c := newServerTestConn(rwc)
 	defer c.CloseNow()
@@ -160,7 +310,11 @@ func BenchmarkWriteBinaryParts(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		rwc.Reset()
-		if err := c.WriteBinaryParts(context.Background(), parts...); err != nil {
+		w, err := c.Writer(context.Background(), MessageBinary)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := w.WritePartsAndClose(parts...); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -240,3 +394,11 @@ func (r *recordingRWC) Reset() {
 	r.b.Reset()
 	r.mu.Unlock()
 }
+
+type failingRWC struct{}
+
+func (failingRWC) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (failingRWC) Write([]byte) (int, error) { return 0, errors.New("write failed") }
+
+func (failingRWC) Close() error { return nil }

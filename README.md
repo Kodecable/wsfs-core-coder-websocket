@@ -1,6 +1,6 @@
-> **This is a downstream fork of coder/websocket carrying invasive performance optimizations specifically for wsfs-core.**
+> This is a downstream fork of coder/websocket carrying invasive performance optimizations specifically **only** for wsfs-core.
 >
-> This fork is maintained as part of the wsfs-core project and is **not intended to be a general-purpose replacement for coder/websocket**.
+> This fork is maintained as part of the wsfs-core project and is **not** intended to be a **general-purpose** replacement for coder/websocket.
 
 # websocket
 
